@@ -1,7 +1,8 @@
-//! Select a region of a Wayland screen, OCR the text inside it, copy it to the clipboard.
+//! Select a region of a Wayland screen, copy the text or QR code inside it.
 //!
 //! Pipeline, entirely in memory:
-//! `slurp` -> `grim -g - -` -> `tesseract stdin stdout -l <lang>` -> `wl-copy`
+//! `slurp` -> `grim -g - -` -> QR decode, falling back to
+//! `tesseract stdin stdout -l <lang>` -> `wl-copy`
 //!
 //! The region can also be named without the pointer (`--full`, `--focused`,
 //! `--geometry`) for keyboard-only use.
@@ -14,7 +15,7 @@ mod toplevel;
 const DEFAULT_LANG: &str = "eng";
 
 const USAGE: &str = "\
-textlens - copy the text inside a screen region to the clipboard
+textlens - copy the text or QR code inside a screen region to the clipboard
 
 USAGE:
     textlens [options]
@@ -44,6 +45,7 @@ enum Region {
     Full,
 }
 
+#[derive(Debug)]
 enum Failure {
     Cancelled,
     Failed(String),
@@ -128,9 +130,33 @@ fn capture_text(args: &Args) -> Result<(), Failure> {
         Region::Geometry(geometry) => grim(Some(geometry))?,
         Region::Full => grim(None)?,
     };
-    let raw = tesseract(&png, &args.lang)?;
-    let text = cleanup(&raw).ok_or_else(|| fail("no text recognised in the selection"))?;
-    copy(&text)
+    let content = recognised_content(&png, &args.lang)?;
+    copy(&content)
+}
+
+/// QR payloads win over OCR text; empty OCR is a failure.
+fn recognised_content(png: &[u8], lang: &str) -> Result<String, Failure> {
+    let payloads = decode_qr(png)?;
+    if !payloads.is_empty() {
+        return Ok(payloads.join("\n"));
+    }
+    let raw = tesseract(png, lang)?;
+    cleanup(&raw).ok_or_else(|| fail("no text or QR code recognised in the selection"))
+}
+
+/// QR payloads in detection order. Non-UTF-8 payloads count as undecodable.
+fn decode_qr(png: &[u8]) -> Result<Vec<String>, Failure> {
+    let image = image::load_from_memory(png)
+        .map_err(|e| fail(format!("cannot read the screenshot: {e}")))?
+        .to_luma8();
+    let mut prepared = rqrr::PreparedImage::prepare(image);
+    Ok(prepared
+        .detect_grids()
+        .into_iter()
+        .filter_map(|grid| grid.decode().ok())
+        .map(|(_, payload)| payload)
+        .filter(|payload| !payload.is_empty())
+        .collect())
 }
 
 /// Screenshot region selected with the pointer. `Ok(None)` means the user cancelled.
@@ -204,11 +230,25 @@ fn tesseract(png: &[u8], lang: &str) -> Result<String, Failure> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `wl-copy` forks a server that serves the selection and outlives us. The server inherits
+/// our stdout/stderr, so neither may be a pipe we wait to close. Feeding stdin from a
+/// thread keeps payloads larger than the pipe buffer from deadlocking.
 fn copy(text: &str) -> Result<(), Failure> {
-    let mut cmd = Command::new("wl-copy");
-    let out = run_piped(&mut cmd, text.as_bytes()).map_err(|e| run_error("wl-copy", e))?;
-    if !out.status.success() {
-        return Err(fail(format!("wl-copy failed: {}", stderr_or_status(&out))));
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| run_error("wl-copy", e))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = text.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let status = child
+        .wait()
+        .map_err(|e| fail(format!("wl-copy failed: {e}")))?;
+    let _ = writer.join();
+    if !status.success() {
+        return Err(fail(format!("wl-copy failed: {status}")));
     }
     Ok(())
 }
@@ -320,5 +360,59 @@ mod tests {
         assert_eq!(cleanup(""), None);
         assert_eq!(cleanup("hello\n\n").as_deref(), Some("hello"));
         assert_eq!(cleanup("  a b\n c \n").as_deref(), Some("a b\n c"));
+    }
+
+    fn qr_png(payload: &str) -> Vec<u8> {
+        let code = qrcode::QrCode::new(payload.as_bytes()).unwrap();
+        let width = code.width();
+        let colors = code.to_colors();
+        let quiet = 4;
+        let scale = 4;
+        let size = ((width + 2 * quiet) * scale) as u32;
+        let mut image = image::GrayImage::from_pixel(size, size, image::Luma([255]));
+        for (i, color) in colors.iter().enumerate() {
+            if *color == qrcode::Color::Dark {
+                let x = ((quiet + i % width) * scale) as u32;
+                let y = ((quiet + i / width) * scale) as u32;
+                for dy in 0..scale as u32 {
+                    for dx in 0..scale as u32 {
+                        image.put_pixel(x + dx, y + dy, image::Luma([0]));
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn decodes_qr_payload_verbatim() {
+        assert_eq!(
+            decode_qr(&qr_png("https://example.com/a?b=c")).unwrap(),
+            vec!["https://example.com/a?b=c".to_string()]
+        );
+    }
+
+    #[test]
+    fn qr_takes_precedence_over_ocr() {
+        // tesseract is never reached when a QR code decodes.
+        assert_eq!(
+            recognised_content(&qr_png("hello qr"), "eng").unwrap(),
+            "hello qr"
+        );
+    }
+
+    #[test]
+    fn plain_image_has_no_qr_and_bad_png_fails() {
+        let plain = image::GrayImage::from_pixel(64, 64, image::Luma([255]));
+        let mut out = Vec::new();
+        plain
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_qr(&out).unwrap().is_empty());
+        assert!(matches!(decode_qr(b"not a png"), Err(Failure::Failed(_))));
     }
 }
